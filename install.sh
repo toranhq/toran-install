@@ -1,38 +1,31 @@
 #!/bin/sh
-# Installs the Toran binary on macOS or Linux from its package on ghcr.io (#146).
+# Installs the Toran binary on macOS or Linux from dl.toran.run, the pool's
+# release downloads (#3429).
 #
-#   gh api -H "Accept: application/vnd.github.raw" repos/toranhq/toran/contents/scripts/install.sh | sh
-#
-# Without repository access, docs/install.md has the command that fetches this
-# file from the package, where every release publishes it.
+#   curl -fsSL https://toran.run/install.sh | sh
 #
 # It reads prompts from the terminal, so it also works piped. With Homebrew,
-# or apt-get or dnf on Linux, it offers to install git and gh, and it offers
-# to sign gh in; it may ask gh
-# for one more scope, which you approve in the browser. It needs curl, a
-# SHA-256 utility, gunzip and mktemp, which come with the OS, and no
-# access to the Toran repository: only read access to the package, which the
-# maintainer grants. It holds no secret. It reads the package with a
-# registry token exchanged from your gh sign-in, the same way Toran's
-# self-update does (src/update/ghcr.ts); neither token is written to disk or
-# passed on a command line.
+# or apt-get or dnf on Linux, it offers to install git and gh, which Toran
+# needs. It needs curl, a SHA-256 utility, gunzip and mktemp, which come with
+# the OS, and the pool's download token, which the maintainer hands out: it
+# takes the one in the keychain (service toran, account release-download), or
+# asks for it once without echo. The token reaches curl only as config on
+# stdin, never in a URL, an argument or a file.
 #
-# It installs ~/.local/bin/toran (TORAN_BIN_DIR to put it elsewhere), and
-# adds that directory to PATH in your shell's profile if it is not there,
-# then runs toran setup in the same terminal. Running it again installs the
-# newest release over the old one.
+# It reads stable.json, then v<version>/toran-<platform>-<arch>.sha256 and
+# .gz, installs ~/.local/bin/toran (TORAN_BIN_DIR to put it elsewhere), adds
+# that directory to PATH in your shell's profile if it is not there, hands the
+# token to toran setup release-download for the self-update, then runs toran
+# setup in the same terminal. Running it again installs the newest release.
 
 set -eu
-TORAN_INSTALLER_RELEASE=v0.104.0
+TORAN_INSTALLER_RELEASE=v0.105.0
 
-REGISTRY=https://ghcr.io
-REPOSITORY=toranhq/toran
-TAG=stable
-CONFIG_TYPE=application/vnd.116labs.gaal.build.v1+json
-SHA256_KEY='io\.github\.toranhq\.toran\.sha256'
-SCOPE=read:packages
-SCOPE_FIX="gh auth refresh -h github.com -s $SCOPE"
-ACCESS_FIX="ask the maintainer for package access"
+DOWNLOAD_HOST=dl.toran.run
+ORIGIN=https://$DOWNLOAD_HOST
+KEYCHAIN_SERVICE=toran
+KEYCHAIN_ACCOUNT="release-download"
+TOKEN_FIX="ask the maintainer for the pool's download token"
 BIN_DIR=${TORAN_BIN_DIR:-${GAAL_BIN_DIR:-"$HOME/.local/bin"}}
 [ "$BIN_DIR" = / ] || BIN_DIR=${BIN_DIR%/}
 
@@ -65,11 +58,6 @@ ask() {
   case "$answer" in y | Y | yes | Yes | YES) return 0 ;; *) return 1 ;; esac
 }
 
-run_interactive() {
-  need_tty
-  "$@" <&3
-}
-
 # macOS ships a git stub that only offers the developer tools, so a tool
 # counts only once it runs.
 tool_available() {
@@ -83,9 +71,11 @@ machine=$(uname -m)
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/toran-install.XXXXXX")
 part=""
+echo_off=""
 cleanup() {
   rm -rf "$tmp"
   if [ -n "$part" ]; then rm -f "$part"; fi
+  if [ -n "$echo_off" ]; then stty echo <&3 2>/dev/null || :; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -176,134 +166,76 @@ else
   die "sha256sum is needed: install coreutils, then run this again"
 fi
 
-# gh's sign-in, and the scope that reads a private package. `--active` skips
-# a stale second account; gh before 2.40 has no such flag.
-status=$(gh auth status --hostname github.com --active 2>&1) ||
-  status=$(gh auth status --hostname github.com 2>&1) || {
-    if ask "gh is not signed in to github.com. Run gh auth login now?"; then
-      run_interactive gh auth login || die "gh sign-in failed: run gh auth login in a terminal, then this again"
-      status=$(gh auth status --hostname github.com --active 2>&1) ||
-        status=$(gh auth status --hostname github.com 2>&1) ||
-        die "gh is not signed in to github.com: run gh auth login, then this again"
-    else
-      die "gh is not signed in to github.com: run gh auth login, then this again"
-    fi
-  }
-# `Token scopes: 'a', 'b'`; gh before 2.40 prints them unquoted. None shown
-# (a token without classic scopes): try anyway.
-scopes=$(printf '%s\n' "$status" | sed -n 's/.*Token scopes:[[:space:]]*//p' | head -n 1)
-# A token kept in hosts.yml stays there: gh would otherwise write the
-# refresh to a keyring that may prompt on a desktop nobody sees (#909).
-insecure=""
-if printf '%s\n' "$status" | grep -q 'hosts\.yml)'; then
-  insecure=--insecure-storage
-  SCOPE_FIX="$SCOPE_FIX $insecure"
-fi
-case "$scopes" in
-  "" | none | None) ;;
+# The pool's download token: the one toran setup release-download stored, else
+# asked for once. The keychain's own tool prints it, so no argument holds it.
+token_source=keychain
+case "$platform" in
+  darwin) token=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null) || token="" ;;
   *)
-    if ! printf '%s\n' "$scopes" | tr -d "'" | tr ',' '\n' |
-      sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -qx "$SCOPE"; then
-      if [ -z "$insecure" ] && [ -n "${SSH_CONNECTION:-}" ] && printf '%s\n' "$status" | grep -q '(keyring)'; then
-        say "gh keeps its token in the keyring, which may prompt on the desktop of this machine, where this SSH session cannot see it. If the refresh hangs, stop it and run: $SCOPE_FIX --insecure-storage"
-      fi
-      say "gh needs the $SCOPE scope to read the Toran package. Approve it in the browser:"
-      # shellcheck disable=SC2086 # $insecure is one flag or nothing
-      run_interactive gh auth refresh -h github.com -s "$SCOPE" $insecure ||
-        die "the scope was not added: run $SCOPE_FIX, then this again"
+    # A locked keyring with no prompt to unlock it never answers, so the lookup is bounded as toran's is.
+    if command -v timeout >/dev/null 2>&1; then
+      token=$(timeout 10 secret-tool lookup service "$KEYCHAIN_SERVICE" account "$KEYCHAIN_ACCOUNT" 2>/dev/null) || token=""
+    else
+      token=$(secret-tool lookup service "$KEYCHAIN_SERVICE" account "$KEYCHAIN_ACCOUNT" 2>/dev/null) || token=""
     fi
     ;;
 esac
-
-# GETs a small JSON document: prints its body, then its HTTP status on a
-# line of its own (000 when curl could not connect). $2 is a line of curl
-# config, given on stdin so a credential never appears in a process listing.
-get() {
-  url=$1
-  config=$2
-  shift 2
-  printf '%s\n' "$config" | curl -sS -L -K - -w '\n%{http_code}' "$@" "$url" 2>"$tmp/curl.err" ||
-    printf '\n000'
-}
-status_of() { printf '%s\n' "$1" | tail -n 1; }
-body_of() { printf '%s\n' "$1" | sed '$d'; }
-# `HTTP 404 MANIFEST_UNKNOWN`, from a registry error body when it has one.
-http_error() {
-  code=$(printf '%s' "$2" | sed -n 's/.*"errors":\[{"code":"\([A-Z_]*\)".*/\1/p')
-  if [ "$1" = 000 ]; then
-    printf 'no connection: %s' "$(head -n 1 "$tmp/curl.err")"
-  elif [ -n "$code" ]; then
-    printf 'HTTP %s %s' "$1" "$code"
-  else
-    printf 'HTTP %s' "$1"
+if [ -z "$token" ]; then
+  token_source=terminal
+  try_tty || die "no download token for $DOWNLOAD_HOST and no terminal to ask for it: run the installer again in a terminal window"
+  printf '%s download token (not shown): ' "$DOWNLOAD_HOST" >&2
+  if stty -echo <&3 2>/dev/null; then echo_off=yes; fi
+  IFS= read -r token <&3 || token=""
+  if [ -n "$echo_off" ]; then
+    stty echo <&3 2>/dev/null || :
+    echo_off=""
   fi
+  printf '\n' >&2
+fi
+token=$(printf '%s' "$token" | tr -d ' \t\r\n')
+[ -n "$token" ] || die "no download token was given: $TOKEN_FIX, then run this again"
+# It is written into curl's config, so only a token's own characters may pass.
+case "$token" in
+  *[!A-Za-z0-9+/=_-]*) die "the download token has characters a download token never has (letters, digits, + / = _ - only): $TOKEN_FIX" ;;
+esac
+
+# GETs $ORIGIN/$1 into the file $2 and prints its HTTP status. The token goes as
+# curl config on stdin; no redirect is followed, so it reaches dl.toran.run only.
+fetch() {
+  printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -sS -K - -o "$2" -w '%{http_code}' "$ORIGIN/$1" 2>"$tmp/curl.err"
 }
-refused() {
-  die "no access to ghcr.io/$REPOSITORY ($1): $ACCESS_FIX; if you were granted it, give gh the $SCOPE scope: $SCOPE_FIX"
+# A token from the keychain is not asked for again, so its refusal names where to replace it.
+answered() {
+  case "$1" in
+    200) ;;
+    401 | 403)
+      if [ "$token_source" = keychain ]; then
+        die "$DOWNLOAD_HOST refused the download token in the keychain (HTTP $1): $TOKEN_FIX, store it with toran setup release-download, then run this again"
+      fi
+      die "$DOWNLOAD_HOST refused the download token (HTTP $1): $TOKEN_FIX, then run this again"
+      ;;
+    000) die "could not reach $DOWNLOAD_HOST: $(head -n 1 "$tmp/curl.err")" ;;
+    *) die "could not read $DOWNLOAD_HOST/$2 (HTTP $1)" ;;
+  esac
 }
 
-# A pull token for the package, exchanged from gh's token (basic auth).
-gh_token=$(gh auth token --hostname github.com 2>/dev/null) || gh_token=""
-[ -n "$gh_token" ] || die "gh has no github.com token: run gh auth login, then this again"
-reply=$(get "$REGISTRY/token?scope=repository:$REPOSITORY:pull&service=ghcr.io" "user = \"toran:$gh_token\"")
-gh_token=""
-code=$(status_of "$reply")
-body=$(body_of "$reply")
-case "$code" in
-  200) ;;
-  401 | 403) die "ghcr.io refused gh's github.com sign-in ($(http_error "$code" "$body")): sign in again with gh auth login, or $ACCESS_FIX" ;;
-  *) die "ghcr.io gave no registry token ($(http_error "$code" "$body"))" ;;
+code=$(fetch stable.json "$tmp/stable.json") || code=000
+answered "$code" stable.json
+release=$(tr -d ' \t\r\n' <"$tmp/stable.json" | sed -n 's/.*"version":"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p')
+[ -n "$release" ] || die "$DOWNLOAD_HOST/stable.json names no release version"
+asset="toran-$platform-$arch"
+sums="v$release/$asset.sha256"
+code=$(fetch "$sums" "$tmp/$asset.sha256") || code=000
+answered "$code" "$sums"
+want=$(head -n 1 "$tmp/$asset.sha256" | cut -d ' ' -f 1)
+case "$want" in
+  *[!0-9a-f]* | "") want="" ;;
 esac
-token=$(printf '%s' "$body" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-[ -n "$token" ] || die "ghcr.io gave no registry token"
-bearer="header = \"Authorization: Bearer $token\""
-
-# The release's manifest.
-reply=$(get "$REGISTRY/v2/$REPOSITORY/manifests/$TAG" "$bearer" -H "Accept: application/vnd.oci.image.manifest.v1+json")
-code=$(status_of "$reply")
-manifest=$(body_of "$reply")
-case "$code" in
-  200) ;;
-  401 | 403 | 404) refused "$(http_error "$code" "$manifest")" ;;
-  *) die "could not read ghcr.io/$REPOSITORY:$TAG ($(http_error "$code" "$manifest"))" ;;
-esac
-case "$manifest" in
-  *"\"$CONFIG_TYPE\""*) ;;
-  *) die "ghcr.io/$REPOSITORY:$TAG is not a Toran release" ;;
-esac
-
-# This Mac's layer: its digest, and the SHA-256 of the binary inside it.
-# With whitespace gone and braces as line breaks, a layer's annotations are
-# one line, and its other fields the lines either side of it.
-flat=$(printf '%s' "$manifest" | tr -d ' \t\r\n' | tr '{' '\n' | tr '}' '\n')
-# A release made before the toran- names ships its layers as gaal-.
-line=""
-for asset in "toran-$platform-$arch" "gaal-$platform-$arch"; do
-  line=$(printf '%s\n' "$flat" | grep -n "\"org\.opencontainers\.image\.title\":\"$asset\.gz\"" | head -n 1 | cut -d: -f1)
-  [ -z "$line" ] || break
-done
-[ -n "$line" ] || die "the release has no toran-$platform-$arch binary"
-fields=$(printf '%s\n' "$flat" | sed -n "$((line - 1))p; $((line + 1))p" | tr ',' '\n')
-annotations=$(printf '%s\n' "$flat" | sed -n "${line}p" | tr ',' '\n')
-digest=$(printf '%s\n' "$fields" | sed -n 's/^"digest":"sha256:\([0-9a-f]\{64\}\)"$/\1/p' | head -n 1)
-want=$(printf '%s\n' "$annotations" | sed -n "s/^\"$SHA256_KEY\":\"\\([0-9a-f]\\{64\\}\\)\"\$/\\1/p" | head -n 1)
-if [ -z "$digest" ] || [ -z "$want" ]; then die "the release names no digest or SHA-256 for $asset"; fi
-
-# Download (ghcr.io redirects to GitHub's storage, where curl sends no
-# token), check it is the layer the manifest names, unpack, and check the
-# binary against the SHA-256 its release published.
+[ "${#want}" -eq 64 ] || die "$DOWNLOAD_HOST/$sums does not start with a SHA-256"
 gz="$tmp/$asset.gz"
-code=$(printf '%s\n' "$bearer" | curl -sS -L -K - -o "$gz" -w '%{http_code}' \
-  "$REGISTRY/v2/$REPOSITORY/blobs/sha256:$digest" 2>"$tmp/curl.err") || code=000
-token=""
-bearer=""
-case "$code" in
-  200) ;;
-  401 | 403 | 404) refused "$(http_error "$code" "$(cat "$gz" 2>/dev/null || true)")" ;;
-  *) die "could not download $asset ($(http_error "$code" "$(cat "$gz" 2>/dev/null || true)"))" ;;
-esac
-got=$(sha256 "$gz")
-[ "$got" = "$digest" ] || die "the download of $asset is not the layer the release names (sha256 $got); try again"
+code=$(fetch "v$release/$asset.gz" "$gz") || code=000
+answered "$code" "v$release/$asset.gz"
 
 mkdir -p "$BIN_DIR"
 dest="$BIN_DIR/toran"
@@ -371,6 +303,10 @@ for dir in $PATH; do
   fi
 done
 IFS=$old_ifs
+# Where the self-update reads it: the keychain, or beside the App keys in key files.
+printf '%s\n' "$token" | "$dest" setup release-download ||
+  say "The download token was not stored, so this binary cannot update itself: fix what is said above, then run $dest setup release-download and paste it."
+token=""
 say "New terminals pick up PATH from the profile."
 if try_tty; then
   "$dest" setup <&3
