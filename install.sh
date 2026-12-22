@@ -19,7 +19,7 @@
 # setup in the same terminal. Running it again installs the newest release.
 
 set -eu
-TORAN_INSTALLER_RELEASE=v1.1.0
+TORAN_INSTALLER_RELEASE=v1.2.0
 
 DOWNLOAD_HOST=dl.toran.run
 ORIGIN=https://$DOWNLOAD_HOST
